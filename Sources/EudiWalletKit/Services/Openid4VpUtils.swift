@@ -34,7 +34,7 @@ import struct OpenID4VP.ClaimPath
 import SwiftyJSON
 import struct WalletStorage.Document
 
-class OpenId4VpUtils {
+public enum OpenId4VpUtils {
 	//  example path: "$['eu.europa.ec.eudiw.pid.1']['family_name']"
 	static let pathNsItemRx = try! NSRegularExpression(pattern: #"\$\['([^']+)'\]\['([^']+)'\]"#, options: .caseInsensitive)
 	// example path: $.given_name_national_character
@@ -204,7 +204,7 @@ class OpenId4VpUtils {
 	}
 
 	/// parse claim-query and return (namespace, itemIdentifier) pair
-	static func parseClaim(_ claim: ClaimsQuery, _ docDataFormat: DocDataFormat) -> (String, RequestItem)? {
+	public static func parseClaim(_ claim: ClaimsQuery, _ docDataFormat: DocDataFormat) -> (String, RequestItem)? {
 		let elementPath = claim.path.value.map(\.claimName)
 		if docDataFormat == .cbor {
 			guard elementPath.count >= 2 else { return nil }
@@ -225,17 +225,29 @@ class OpenId4VpUtils {
 		logger.info("Parsed DCQL query paths", metadata: ["query.paths": "\(String(describing: query.map { $0.value.map(\.description) }), sensitivity: .public)"])
 		let presentedSdJwt = try sdJwt.present(query: query)
 		guard let presentedSdJwt else { return nil }
-		let digestCreator = DigestCreator(hashingAlgorithm: hashingAlg)
-		guard let sdHash = digestCreator.hashAndBase64Encode(input: CompactSerialiser(signedSDJWT: presentedSdJwt).serialised) else { return nil }
+		guard let kbJwt = try makeKeyBindingJWT(for: presentedSdJwt, digestCreator: DigestCreator(hashingAlgorithm: hashingAlg),
+			signAlg: signAlg, nonce: nonce, aud: aud, transactionData: transactionData,
+			supportedTransactionDataTypes: supportedTransactionDataTypes) else { return nil }
+		return try await SDJWTIssuer.presentation(holdersPrivateKey: signer, signedSDJWT: presentedSdJwt,
+			disclosuresToPresent: presentedSdJwt.disclosures, keyBindingJWT: kbJwt)
+	}
+
+	/// Builds the unsigned key-binding JWT for the exact disclosures selected for presentation.
+	/// Pass an unbound presentation and the digest algorithm specified by its issuer.
+	public static func makeKeyBindingJWT(
+		for presentedSdJwt: SignedSDJWT, digestCreator: DigestCreator, signAlg: JSONWebAlgorithms.SigningAlgorithm,
+		nonce: String, aud: String, transactionData: [PresentationTransactionData]? = nil,
+		supportedTransactionDataTypes: [SupportedTransactionDataType] = []
+	) throws -> sending KBJWT? {
+		guard presentedSdJwt.kbJwt == nil,
+			let sdHash = digestCreator.hashAndBase64Encode(input: CompactSerialiser(signedSDJWT: presentedSdJwt).serialised) else { return nil }
 		let issuedAtTimestamp = Int(Date().timeIntervalSince1970.rounded())
 		var payload = [Keys.nonce.rawValue: nonce, Keys.aud.rawValue: aud, Keys.iat.rawValue: issuedAtTimestamp, Keys.sdHash.rawValue: sdHash] as [String : Any]
-		  // Process transaction data hashes if available
+		// Process transaction data hashes if available
 		if let transactionData {
 			payload.merge(try PresentationTransactionData.keyBindingClaims(transactionData, supportedTypes: supportedTransactionDataTypes)) { _, new in new }
 		}
-		let kbJwt: KBJWT = try KBJWT(header: DefaultJWSHeaderImpl(algorithm: signAlg), kbJwtPayload: JSON(payload))
-		let holderPresentation = try await SDJWTIssuer.presentation(holdersPrivateKey: signer, signedSDJWT: presentedSdJwt, disclosuresToPresent: presentedSdJwt.disclosures, keyBindingJWT: kbJwt)
-		return holderPresentation
+		return try KBJWT(header: DefaultJWSHeaderImpl(algorithm: signAlg), kbJwtPayload: JSON(payload))
 	}
 
 	static func sha256Hash(_ input: String) -> String {
@@ -564,65 +576,64 @@ extension OpenId4VpUtils {
 		return SdJwtUtils.presentedClaimPaths(presented)
 	}
 
-	/// Resolves claims for a specific credential query and credential
-	/// - Throws: WalletError if claims cannot be satisfied, with details about the first missing claim
 	static func resolveClaimsForCredential(credQuery: CredentialQuery, credId: String, queryable: DcqlQueryable) throws(WalletError) -> [ClaimsQuery] {
-		// If no claims specified, return empty array (only mandatory claims)
-		guard let claims = credQuery.claims, !claims.isEmpty else {
+		try resolveClaimsForCredential(credQuery: credQuery) { claim in
+			if let values = claim.values, !values.isEmpty {
+				return queryable.hasClaimWithValue(id: credId, claimPath: claim.path, values: values) ? claim : nil
+			}
+			return queryable.hasClaim(id: credId, claimPath: claim.path) ? claim : nil
+		}
+	}
+
+	/// Returns matches for the first satisfiable claim set, or all claims when no sets are specified.
+	/// Return nil for a missing claim or value mismatch. The matcher may run for rejected
+	/// alternatives, so only disclose items from the returned array.
+	public static func resolveClaimsForCredential<Match>(
+		credQuery: CredentialQuery, match: (ClaimsQuery) -> Match?
+	) throws(WalletError) -> [Match] {
+		guard let claims = credQuery.claims else {
+			guard credQuery.claimSets == nil else {
+				throw WalletError(description: "claim_sets requires claims", code: .dcqlQueryNotSatisfied)
+			}
 			return []
 		}
-		// If claim_sets is present, try to satisfy one of the claim set options
-		if let claimSets = credQuery.claimSets, !claimSets.isEmpty {
-			// Try each claim set option in order, all of the option claims must be satisfied
-			var firstMissingClaimInOption: ClaimPath?
-			for claimSetOption in claimSets {
-				var selectedPaths: [ClaimsQuery] = []
-				firstMissingClaimInOption = nil
-				for claimId in claimSetOption {
-					// Find the claim with this ID
-					guard let claim = claims.first(where: { $0.id?.id == claimId.id }) else {
-						firstMissingClaimInOption = ClaimPath([.claim(name: "unknown_claim_\(claimId.id)")])
-						break // skip remaining claims in this option
-					}
-					// Check value matching if specified
-					if let values = claim.values, !values.isEmpty {
-						if !queryable.hasClaimWithValue(id: credId, claimPath: claim.path, values: values) {
-							firstMissingClaimInOption = claim.path
-							break // skip remaining claims in this option
-						}
-					} else if !queryable.hasClaim(id: credId, claimPath: claim.path) {
-						firstMissingClaimInOption = claim.path
-						if firstMissingClaimInOption == nil {firstMissingClaimInOption = claim.path}
-						break // skip remaining claims in this option
-					}
-					selectedPaths.append(claim)
-				} // next claimId
-				if firstMissingClaimInOption == nil {
-					// This claim set option can be satisfied
-					return selectedPaths
-				}
-			} // next claimSetOption
-			// No claim set option could be satisfied
-			let claimPathStr = firstMissingClaimInOption?.value.map(\.claimName).joined(separator: "/") ?? "unknown"
-			throw WalletError(description: "No claim_set option satisfied. First missing claim: \(claimPathStr)", code: .claimSetNotSatisfied, context: ["claimPath": claimPathStr])
-		} else {
-			// No claim_sets: all claims must be available
-			var selectedPaths: [ClaimsQuery] = []
-			for claim in claims {
-				// Check if the credential has this claim
-				if let values = claim.values, !values.isEmpty {
-					if !queryable.hasClaimWithValue(id: credId, claimPath: claim.path, values: values) {
-						let claimPathStr = claim.path.value.map(\.claimName).joined(separator: "/")
-						throw WalletError(description: "Claim value mismatch for: \(claimPathStr)", code: .claimValueMismatch, context: ["claimPath": claimPathStr])
-					}
-				} else if !queryable.hasClaim(id: credId, claimPath: claim.path) {
-					let claimPathStr = claim.path.value.map(\.claimName).joined(separator: "/")
-					throw WalletError(description: "Claim not found: \(claimPathStr)", code: .claimNotFound, context: ["claimPath": claimPathStr])
-				}
-				selectedPaths.append(claim)
-			}
-			return selectedPaths
+		let ids = claims.compactMap(\.id)
+		let known = Set(ids)
+		guard !claims.isEmpty, known.count == ids.count else {
+			throw WalletError(description: "Invalid DCQL claim IDs", code: .dcqlQueryNotSatisfied)
 		}
+		if let sets = credQuery.claimSets {
+			guard !sets.isEmpty, sets.allSatisfy({ !$0.isEmpty && $0.isSubset(of: known) }) else {
+				throw WalletError(description: "Invalid DCQL claim set", code: .dcqlQueryNotSatisfied)
+			}
+		}
+
+		var firstMissing: ClaimsQuery?
+		nextOption: for option in credQuery.claimSets?.map(Optional.some) ?? [nil] {
+			var matches = [Match]()
+			for claim in claims {
+				if let option, claim.id.map(option.contains) != true { continue }
+				guard let result = match(claim) else {
+					firstMissing = firstMissing ?? claim
+					continue nextOption
+				}
+				matches.append(result)
+			}
+			return matches
+		}
+
+		guard let claim = firstMissing else {
+			throw WalletError(description: "No claim set satisfied", code: .claimSetNotSatisfied)
+		}
+		let path = claim.path.value.map(\.claimName).joined(separator: "/")
+		let context = ["claimPath": path]
+		if credQuery.claimSets != nil {
+			throw WalletError(description: "No claim_set option satisfied. First missing claim: \(path)", code: .claimSetNotSatisfied, context: context)
+		}
+		if claim.values?.isEmpty == false {
+			throw WalletError(description: "Claim value mismatch for: \(path)", code: .claimValueMismatch, context: context)
+		}
+		throw WalletError(description: "Claim not found: \(path)", code: .claimNotFound, context: context)
 	}
 }
 #endif

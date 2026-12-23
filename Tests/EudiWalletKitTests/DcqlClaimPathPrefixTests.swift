@@ -41,6 +41,14 @@ struct DcqlClaimPathPrefixTests {
     #expect(!queryable.hasClaim(id: "pid", claimPath: locality))
   }
 
+  @Test func invalidAlternativeIsRejectedEvenWhenFirstSetMatches() throws {
+    let data = Data(#"{"credentials":[{"id":"pid","format":"dc+sd-jwt","meta":{"vct_values":["urn:eudi:pid:1"]},"claims":[{"id":"country","path":["place_of_birth","country"]}],"claim_sets":[["country"],["unknown"]]}]}"#.utf8)
+    let query = try JSONDecoder().decode(DCQL.self, from: data)
+    #expect(throws: WalletError.self) {
+      try OpenId4VpUtils.resolveClaimsForCredential(credQuery: query.credentials[0]) { $0.path }
+    }
+  }
+
   @Test func claimSetsSelectFirstOptionTheCredentialHas() throws {
     let data = Data(#"{"credentials":[{"id":"my_credential","format":"dc+sd-jwt","meta":{"vct_values":["urn:eudi:pid:1"]},"claims":[{"id":"pob_locality","path":["place_of_birth","locality"]},{"id":"pob_region","path":["place_of_birth","region"]},{"id":"pob_country","path":["place_of_birth","country"]}],"claim_sets":[["pob_locality"],["pob_region"],["pob_country"]]}]}"#.utf8)
     let query = try JSONDecoder().decode(DCQL.self, from: data)
